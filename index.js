@@ -110,6 +110,16 @@ app.get('/api/health', async (req, res) => ok(res, { status: 'ok', time: new Dat
 app.get('/api/me', requireAuth, (req, res) => ok(res, req.user));
 app.get('/api/users/me', requireAuth, (req, res) => ok(res, req.user));
 
+// ---------- ImgBB upload (key server-side only) ----------
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.mimetype)) cb(null, true);
+    else cb(new Error('Only JPEG, PNG, WebP or GIF images are allowed'));
+  },
+});
+
 // ---------- boot ----------
 const db = await getDb();
 await initIndexes(db);
