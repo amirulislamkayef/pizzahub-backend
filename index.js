@@ -119,6 +119,97 @@ const upload = multer({
     else cb(new Error('Only JPEG, PNG, WebP or GIF images are allowed'));
   },
 });
+// Public (used by the signup form before an account exists) but strictly
+// validated: image MIME types only, 5 MB max, ImgBB key stays server-side.
+app.post('/api/upload/image', upload.single('image'), async (req, res) => {
+  try {
+    if (!req.file) return fail(res, 400, 'No image file provided');
+    if (!process.env.IMGBB_API_KEY) return fail(res, 500, 'Image upload is not configured on the server');
+    const form = new FormData();
+    form.append('image', new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname || 'image');
+    const r = await fetch(`https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`, { method: 'POST', body: form });
+    const json = await r.json().catch(() => null);
+    if (!r.ok || !json?.success) return fail(res, 502, json?.error?.message || 'ImgBB upload failed');
+    return ok(res, { url: json.data.url, displayUrl: json.data.display_url, deleteUrl: json.data.delete_url }, 201);
+  } catch (e) { return fail(res, 400, e.message || 'Image upload failed'); }
+});
+
+// ---------- Products ----------
+app.get('/api/public/products', async (req, res) => {
+  try {
+    const db = await getDb();
+    const { search = '', category = '', minPrice = '', maxPrice = '', sort = 'newest', page = 1, limit = 12 } = req.query;
+    const filter = { status: 'approved' };
+    if (CATEGORIES.includes(category)) filter.category = category;
+    if (search) filter.$or = [{ name: new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }];
+    if (minPrice !== '' || maxPrice !== '') {
+      filter.price = {};
+      if (minPrice !== '') filter.price.$gte = num(minPrice, 0);
+      if (maxPrice !== '') filter.price.$lte = num(maxPrice, Number.MAX_SAFE_INTEGER);
+    }
+    const sortMap = { newest: { createdAt: -1 }, 'price-asc': { price: 1 }, 'price-desc': { price: -1 } };
+    const lim = Math.min(50, Math.max(1, parseInt(limit) || 12));
+    const pg = Math.max(1, parseInt(page) || 1);
+    const [items, total] = await Promise.all([
+      db.collection('products').find(filter).sort(sortMap[sort] || sortMap.newest).skip((pg - 1) * lim).limit(lim).toArray(),
+      db.collection('products').countDocuments(filter),
+    ]);
+    return ok(res, { items, total, page: pg, limit: lim, totalPages: Math.ceil(total / lim) });
+  } catch (e) { console.error(e); return fail(res, 500, 'Failed to load products'); }
+});
+
+app.get('/api/public/products/:id', async (req, res) => {
+  const db = await getDb();
+  const p = await db.collection('products').findOne({ _id: oid(req.params.id), status: 'approved' });
+  if (!p) return fail(res, 404, 'Product not found');
+  return ok(res, p);
+});
+
+const cleanProduct = (b = {}) => ({
+  name: String(b.name || '').trim(),
+  description: String(b.description || '').trim(),
+  price: num(b.price, NaN),
+  category: CATEGORIES.includes(b.category) ? b.category : 'Pizza',
+  image: String(b.image || '').trim(),
+});
+
+app.post('/api/products', requireAuth, requireRole('vendor'), async (req, res) => {
+  if (!req.user.premium) return fail(res, 403, 'Premium membership is required to add products');
+  const p = cleanProduct(req.body);
+  if (!p.name || !Number.isFinite(p.price) || p.price <= 0) return fail(res, 400, 'Valid name and a positive price are required');
+  const db = await getDb();
+  const now = new Date();
+  const doc = { ...p, vendorId: req.user.id, vendorName: req.user.name, vendorEmail: req.user.email, status: 'pending', createdAt: now, updatedAt: now };
+  const r = await db.collection('products').insertOne(doc);
+  return ok(res, { ...doc, _id: r.insertedId }, 201);
+});
+
+app.get('/api/products/vendor/mine', requireAuth, requireRole('vendor'), async (req, res) => {
+  const db = await getDb();
+  const items = await db.collection('products').find({ vendorId: req.user.id }).sort({ createdAt: -1 }).toArray();
+  return ok(res, items);
+});
+
+app.put('/api/products/:id', requireAuth, requireRole('vendor'), async (req, res) => {
+  const db = await getDb();
+  const existing = await db.collection('products').findOne({ _id: oid(req.params.id) });
+  if (!existing || existing.vendorId !== req.user.id) return fail(res, 404, 'Product not found');
+  const p = cleanProduct({ ...existing, ...req.body });
+  if (!p.name || !Number.isFinite(p.price) || p.price <= 0) return fail(res, 400, 'Valid name and a positive price are required');
+  const needsReapproval = existing.status === 'approved' && ['name', 'description', 'price', 'category', 'image'].some((k) => String(existing[k]) !== String(p[k]));
+  const updated = { ...p, status: needsReapproval ? 'pending' : existing.status, updatedAt: new Date() };
+  delete updated._id; delete updated.vendorId; delete updated.vendorName; delete updated.vendorEmail; delete updated.createdAt;
+  await db.collection('products').updateOne({ _id: existing._id }, { $set: updated });
+  return ok(res, { ...existing, ...updated });
+});
+
+app.delete('/api/products/:id', requireAuth, requireRole('vendor'), async (req, res) => {
+  const db = await getDb();
+  const existing = await db.collection('products').findOne({ _id: oid(req.params.id) });
+  if (!existing || existing.vendorId !== req.user.id) return fail(res, 404, 'Product not found');
+  await db.collection('products').deleteOne({ _id: existing._id });
+  return ok(res, { deleted: true });
+});
 
 // ---------- boot ----------
 const db = await getDb();
