@@ -270,6 +270,68 @@ app.get('/api/payments/mine', requireAuth, async (req, res) => {
   return ok(res, await db.collection('payments').find({ userId: req.user.id }).sort({ createdAt: -1 }).toArray());
 });
 
+// ---------- Admin ----------
+const admin = [requireAuth, requireRole('admin')];
+app.get('/api/admin/stats', ...admin, async (req, res) => {
+  const db = await getDb();
+  const [users, vendors, customers, premiumVendors, products, pendingProducts, orders, pendingOrders, completedOrders] = await Promise.all([
+    db.collection('user').countDocuments(), db.collection('user').countDocuments({ role: 'vendor' }),
+    db.collection('user').countDocuments({ role: 'customer' }), db.collection('user').countDocuments({ role: 'vendor', premium: true }),
+    db.collection('products').countDocuments(), db.collection('products').countDocuments({ status: 'pending' }),
+    db.collection('orders').countDocuments(), db.collection('orders').countDocuments({ status: 'pending' }),
+    db.collection('orders').countDocuments({ status: 'completed' }),
+  ]);
+  return ok(res, { totalUsers: users, totalVendors: vendors, totalCustomers: customers, totalPremiumVendors: premiumVendors, totalProducts: products, pendingProducts, totalOrders: orders, pendingOrders, completedOrders });
+});
+app.get('/api/admin/users', ...admin, async (req, res) => {
+  const db = await getDb();
+  const { search = '', role = '', premium = '' } = req.query;
+  const filter = {};
+  if (role) filter.role = role;
+  if (premium === 'premium') filter.premium = true;
+  if (premium === 'normal') filter.premium = { $ne: true };
+  if (search) filter.$or = [{ name: new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }, { email: new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }];
+  const docs = await db.collection('user').find(filter).sort({ createdAt: -1 }).limit(500).toArray();
+  // Safe projection only â€” never expose tokens/passwords.
+  return ok(res, docs.map(toPublicUser));
+});
+app.get('/api/admin/users/:id', ...admin, async (req, res) => {
+  const db = await getDb();
+  const u = await findUserByAnyId(db, req.params.id);
+  if (!u) return fail(res, 404, 'User not found');
+  const [products, orders] = await Promise.all([
+    db.collection('products').countDocuments({ vendorId: String(u._id) }),
+    db.collection('orders').countDocuments({ $or: [{ customerId: String(u._id) }, { vendorId: String(u._id) }] }),
+  ]);
+  return ok(res, { ...toPublicUser(u), productCount: products, orderCount: orders });
+});
+app.get('/api/admin/products', ...admin, async (req, res) => {
+  const db = await getDb();
+  const filter = req.query.status ? { status: req.query.status } : {};
+  return ok(res, await db.collection('products').find(filter).sort({ createdAt: -1 }).limit(500).toArray());
+});
+app.patch('/api/admin/products/:id/status', ...admin, async (req, res) => {
+  const status = String(req.body.status || '');
+  if (!['approved', 'rejected', 'pending'].includes(status)) return fail(res, 400, 'Invalid product status');
+  const db = await getDb();
+  const r = await db.collection('products').updateOne({ _id: oid(req.params.id) }, { $set: { status, reviewedAt: new Date(), updatedAt: new Date() } });
+  if (!r.matchedCount) return fail(res, 404, 'Product not found');
+  return ok(res, { _id: req.params.id, status });
+});
+app.get('/api/admin/orders', ...admin, async (req, res) => {
+  const db = await getDb();
+  const filter = {};
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.search) filter.$or = [{ productName: new RegExp(req.query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }, { customerEmail: new RegExp(req.query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }];
+  return ok(res, await db.collection('orders').find(filter).sort({ createdAt: -1 }).limit(500).toArray());
+});
+app.get('/api/admin/payments', ...admin, async (req, res) => {
+  const db = await getDb();
+  return ok(res, await db.collection('payments').find({}).sort({ createdAt: -1 }).limit(500).toArray());
+});
+
+// Fallback 404 for unknown API routes
+app.use('/api', (req, res) => fail(res, 404, 'API endpoint not found'));
 
 // ---------- boot ----------
 const db = await getDb();
