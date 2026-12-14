@@ -211,6 +211,66 @@ app.delete('/api/products/:id', requireAuth, requireRole('vendor'), async (req, 
   return ok(res, { deleted: true });
 });
 
+// ---------- Orders ----------
+app.post('/api/orders', requireAuth, async (req, res) => {
+  const db = await getDb();
+  const quantity = Math.max(1, Math.min(100, parseInt(req.body.quantity) || 1));
+  const product = await db.collection('products').findOne({ _id: oid(req.body.productId), status: 'approved' });
+  if (!product) return fail(res, 404, 'Approved product not found');
+  const now = new Date();
+  const doc = {
+    customerId: req.user.id, customerName: req.user.name, customerEmail: req.user.email,
+    productId: String(product._id), vendorId: product.vendorId, vendorName: product.vendorName,
+    productName: product.name, productImage: product.image, category: product.category,
+    price: product.price, quantity, totalAmount: +(product.price * quantity).toFixed(2),
+    status: 'pending', paymentNote: 'Demo Payment â€” no real online payment was taken',
+    createdAt: now, updatedAt: now,
+  };
+  const r = await db.collection('orders').insertOne(doc);
+  return ok(res, { ...doc, _id: r.insertedId }, 201);
+});
+
+app.get('/api/orders/me', requireAuth, async (req, res) => {
+  const db = await getDb();
+  return ok(res, await db.collection('orders').find({ customerId: req.user.id }).sort({ createdAt: -1 }).toArray());
+});
+
+app.patch('/api/orders/:id/cancel', requireAuth, async (req, res) => {
+  const db = await getDb();
+  const order = await db.collection('orders').findOne({ _id: oid(req.params.id) });
+  if (!order || order.customerId !== req.user.id) return fail(res, 404, 'Order not found');
+  if (!['pending', 'accepted'].includes(order.status)) return fail(res, 400, `A ${order.status} order cannot be cancelled`);
+  await db.collection('orders').updateOne({ _id: order._id }, { $set: { status: 'cancelled', updatedAt: new Date() } });
+  return ok(res, { ...order, status: 'cancelled' });
+});
+
+app.get('/api/vendor/orders', requireAuth, requireRole('vendor'), async (req, res) => {
+  const db = await getDb();
+  return ok(res, await db.collection('orders').find({ vendorId: req.user.id }).sort({ createdAt: -1 }).toArray());
+});
+
+const ORDER_FLOW = { pending: ['accepted', 'cancelled'], accepted: ['completed', 'cancelled'], cancelled: [], completed: [] };
+app.patch('/api/vendor/orders/:id/status', requireAuth, requireRole('vendor'), async (req, res) => {
+  const db = await getDb();
+  const order = await db.collection('orders').findOne({ _id: oid(req.params.id) });
+  if (!order || order.vendorId !== req.user.id) return fail(res, 404, 'Order not found');
+  const nextStatus = String(req.body.status || '');
+  if (!(ORDER_FLOW[order.status] || []).includes(nextStatus)) return fail(res, 400, `Cannot move order from ${order.status} to ${nextStatus}`);
+  await db.collection('orders').updateOne({ _id: order._id }, { $set: { status: nextStatus, updatedAt: new Date() } });
+  return ok(res, { ...order, status: nextStatus });
+});
+
+app.get('/api/stripe/payment-status', requireAuth, async (req, res) => {
+  const db = await getDb();
+  const payments = await db.collection('payments').find({ userId: req.user.id }).sort({ createdAt: -1 }).toArray();
+  return ok(res, { premium: req.user.premium === true, payments });
+});
+app.get('/api/payments/mine', requireAuth, async (req, res) => {
+  const db = await getDb();
+  return ok(res, await db.collection('payments').find({ userId: req.user.id }).sort({ createdAt: -1 }).toArray());
+});
+
+
 // ---------- boot ----------
 const db = await getDb();
 await initIndexes(db);
