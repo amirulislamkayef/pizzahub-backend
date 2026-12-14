@@ -338,3 +338,5 @@ const db = await getDb();
 await initIndexes(db);
 console.log('Connected to MongoDB (singleton client), indexes ready');
 app.listen(port, () => console.log(`PizzaHub API running on port ${port}`));
+
+export default app
